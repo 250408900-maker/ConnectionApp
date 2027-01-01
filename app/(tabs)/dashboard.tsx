@@ -31,11 +31,11 @@ type FeatureTile = {
   key: string;
   label: string;
   icon: keyof typeof Feather.glyphMap;
-  status: "Active" | "Web Only" | "Not Implemented";
+  status: "Active" | "Not Implemented";
 };
 
-// Real capabilities of this app today. Screen sharing is web-only (native
-// deferred), and there's no end-to-end encryption implemented anywhere in
+// Real capabilities of this app today. Screen sharing isn't built on any
+// platform, and there's no end-to-end encryption implemented anywhere in
 // the codebase — messages/files go through the relay server over an
 // unencrypted (http://) connection, and calls rely on WebRTC's own
 // transport security rather than anything the app adds. Don't flip these
@@ -45,7 +45,7 @@ const FEATURES: FeatureTile[] = [
   { key: "voice-msg", label: "Voice Messages", icon: "mic", status: "Active" },
   { key: "voice-call", label: "Voice Calls", icon: "phone", status: "Active" },
   { key: "files", label: "File Sharing", icon: "file", status: "Active" },
-  { key: "screen", label: "Screen Sharing", icon: "monitor", status: "Web Only" },
+  { key: "screen", label: "Screen Sharing", icon: "monitor", status: "Not Implemented" },
   { key: "e2e", label: "End-to-End Encryption", icon: "shield", status: "Not Implemented" },
 ];
 
@@ -294,14 +294,13 @@ export default function DashboardScreen() {
               <Feather
                 name={f.icon}
                 size={16}
-                color={f.status === "Active" ? C.accent : f.status === "Web Only" ? C.warning : C.textFaint}
+                color={f.status === "Active" ? C.accent : C.textFaint}
               />
               <Text style={styles.featureLabel}>{f.label}</Text>
               <Text
                 style={[
                   styles.featureStatus,
                   f.status === "Active" && { color: C.accent },
-                  f.status === "Web Only" && { color: C.warning },
                   f.status === "Not Implemented" && { color: C.textFaint },
                 ]}
               >

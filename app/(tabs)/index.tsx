@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 
 import {
-  Alert,
   Animated,
   Image,
+  KeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
@@ -29,6 +29,8 @@ import {
 } from "@/constants/dashboard-theme";
 import { socket } from "@/constants/socket";
 import { useWideLayout } from "@/hooks/use-wide-layout";
+import { showDialog } from "@/lib/dialog";
+import { downloadOnWeb, saveReceivedFile } from "@/lib/received-file";
 import {
   bumpFileCount,
   bumpMessageCount,
@@ -61,13 +63,29 @@ async function getMicStream(): Promise<any> {
   return mediaDevices.getUserMedia({ audio: true, video: false });
 }
 
+// STUN is enough on the same network. Calls between two different networks
+// (e.g. mobile data to home wifi) often need a TURN server as well.
+const TURN_URL = process.env.EXPO_PUBLIC_TURN_URL;
+
 const ICE_SERVERS = {
   iceServers: [
     { urls: "stun:stun.l.google.com:19302" },
-    // Add a TURN server here for reliability off local wifi, e.g.:
-    // { urls: "turn:your.turn.host:3478", username: "user", credential: "pass" },
+    ...(TURN_URL
+      ? [
+          {
+            urls: TURN_URL,
+            username: process.env.EXPO_PUBLIC_TURN_USERNAME,
+            credential: process.env.EXPO_PUBLIC_TURN_CREDENTIAL,
+          },
+        ]
+      : []),
   ],
 };
+
+// How long an unanswered call rings, and how long a connected call may lose
+// its network path before we give up on it.
+const CALL_RING_TIMEOUT_MS = 45000;
+const CALL_RECONNECT_GRACE_MS = 15000;
 
 type CallState = "idle" | "calling" | "ringing" | "connected";
 
@@ -163,11 +181,6 @@ const CHUNK_SIZE = 64000;
 const MAX_FILE_BYTES = 25 * 1024 * 1024; // 25MB
 
 const mono = Platform.select({ ios: "Menlo", android: "monospace", default: "monospace" });
-
-// ⚠️ Paste your ORIGINAL long notification-sound base64 string back in here
-// (or use require("./assets/notification.mp3")) — this is a shortened
-// placeholder and will not decode correctly as-is.
-const NOTIFICATION_SOUND_URI = "data:audio/wav;base64,UklGRkIYAABXQVZFZm10IBAAAAABAAEAIlYAAESsAAACABAAZGF0YR4YAAAA";
 
 function makeMessageId() {
   return `${Date.now()}-${Math.random()}`;
@@ -291,6 +304,9 @@ export default function HomeScreen() {
   const isTypingRef = useRef(false);
   const roleRef = useRef<"host" | "guest" | null>(null);
   const sessionCodeRef = useRef("");
+  // Proves to the server that a reconnecting socket is this same device.
+  const sessionTokenRef = useRef<string | undefined>(undefined);
+  const recordingRef = useRef<Audio.Recording | null>(null);
   const pairedAtRef = useRef<number | null>(null);
   const notificationSoundRef = useRef<Audio.Sound | null>(null);
   const voiceSoundRef = useRef<Audio.Sound | null>(null);
@@ -307,6 +323,11 @@ export default function HomeScreen() {
   // forcing that whole effect to tear down and re-run on every call-state
   // change. See callStateRef sync effect below.
   const callStateRef = useRef<CallState>("idle");
+  // Changes whenever a call starts or ends, so work that was waiting (on the
+  // microphone prompt, say) can tell that its call is already over.
+  const callAttemptRef = useRef(0);
+  const ringTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const callDropTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Tracks in-progress incoming transfers, keyed by transferId, so chunks
   // that arrive out of order (or interleaved with another transfer) still
@@ -330,9 +351,11 @@ export default function HomeScreen() {
     sessionCodeRef.current = sessionCode;
   }, [sessionCode]);
 
-  useEffect(() => {
-    callStateRef.current = callState;
-  }, [callState]);
+  function updateCallState(next: CallState) {
+    callStateRef.current = next;
+    setCallState(next);
+    patchSession({ callState: next });
+  }
 
   function logActivity(text: string, kind: ActivityEntry["kind"] = "info") {
     setActivityLog((current) => {
@@ -347,7 +370,7 @@ export default function HomeScreen() {
     async function loadSound() {
       try {
         await Audio.setAudioModeAsync({ playsInSilentModeIOS: true });
-        const { sound } = await Audio.Sound.createAsync({ uri: NOTIFICATION_SOUND_URI });
+        const { sound } = await Audio.Sound.createAsync(require("@/assets/sounds/notification.wav"));
         if (isMounted) {
           notificationSoundRef.current = sound;
         } else {
@@ -424,7 +447,10 @@ export default function HomeScreen() {
       setPeerOnline(false);
       setPeerTyping(false);
       roleRef.current = null;
+      sessionCodeRef.current = "";
+      sessionTokenRef.current = undefined;
       incomingTransfersRef.current = {};
+      discardRecording();
       resetChannelState();
       cleanupCall();
     }
@@ -436,6 +462,7 @@ export default function HomeScreen() {
         socket.emit("rejoin-session", {
           sessionCode: sessionCodeRef.current,
           role: roleRef.current,
+          token: sessionTokenRef.current,
         });
       } else {
         setLinkState("online");
@@ -444,12 +471,11 @@ export default function HomeScreen() {
 
     function handleDisconnect() {
       logActivity("Disconnected from server", "bad");
-      if (sessionCodeRef.current) {
-        setLinkState("lost");
-        setPeerOnline(false);
-      } else {
-        setLinkState("lost");
-      }
+      setLinkState("lost");
+      setPeerOnline(false);
+      setPeerTyping(false);
+      failIncomingTransfers();
+      if (callStateRef.current === "calling" || callStateRef.current === "ringing") cleanupCall();
     }
 
     function handleReconnectAttempt(attempt: number) {
@@ -462,8 +488,28 @@ export default function HomeScreen() {
       logActivity("Auto-reconnect gave up — try manually", "bad");
     }
 
-    function handleSessionCreated(code: string) {
+    function failIncomingTransfers(transferId?: string) {
+      const ids = transferId ? [transferId] : Object.keys(incomingTransfersRef.current);
+      for (const id of ids) {
+        const transfer = incomingTransfersRef.current[id];
+        if (!transfer) continue;
+        delete incomingTransfersRef.current[id];
+        setMessages((current) =>
+          current.map((m) => (m.id === transfer.messageId ? { ...m, status: "failed" } : m))
+        );
+        logActivity(`Transfer interrupted: ${transfer.fileName}`, "bad");
+      }
+    }
+
+    function handleFileTransferCancel(payload: { transferId: string }) {
+      failIncomingTransfers(payload.transferId);
+    }
+
+    function handleSessionCreated(code: string, details?: { token?: string }) {
+      cleanupCall();
       roleRef.current = "host";
+      sessionCodeRef.current = code;
+      sessionTokenRef.current = details?.token;
       setSessionCode(code);
       setLinkState("waiting");
       setMessages([]);
@@ -480,8 +526,10 @@ export default function HomeScreen() {
       logActivity(`Channel created: ${code}`, "good");
     }
 
-    function handleJoinSuccess(code: string) {
+    function handleJoinSuccess(code: string, details?: { token?: string }) {
       roleRef.current = "guest";
+      sessionCodeRef.current = code;
+      sessionTokenRef.current = details?.token;
       setSessionCode(code);
       setLinkState("paired");
       setMessages([]);
@@ -497,7 +545,7 @@ export default function HomeScreen() {
     }
 
     function handleJoinError(errorMessage: string) {
-      Alert.alert("Could not join", errorMessage);
+      showDialog("Could not join", errorMessage);
       setLinkState("error");
       logActivity(`Join failed: ${errorMessage}`, "bad");
     }
@@ -511,14 +559,14 @@ export default function HomeScreen() {
 
     function handleRejoinSuccess(payload: { sessionCode: string; peerOnline: boolean }) {
       setSessionCode(payload.sessionCode);
-      setLinkState("paired");
+      setLinkState(payload.peerOnline ? "paired" : "waiting");
       setPeerOnline(payload.peerOnline);
       patchSession({ sessionCode: payload.sessionCode, peerOnline: payload.peerOnline });
       logActivity("Rejoined channel after reconnect", "good");
     }
 
     function handleRejoinError(errorMessage: string) {
-      Alert.alert("Channel expired", errorMessage);
+      showDialog("Channel expired", errorMessage);
       resetSessionState();
       setLinkState("closed");
       logActivity(`Rejoin failed: ${errorMessage}`, "bad");
@@ -528,10 +576,14 @@ export default function HomeScreen() {
       setPeerOnline(false);
       setPeerTyping(false);
       patchSession({ peerOnline: false });
+      failIncomingTransfers();
+      // A connected call has its own direct path and its own drop timer.
+      if (callStateRef.current === "calling" || callStateRef.current === "ringing") cleanupCall();
       logActivity("Peer went offline", "bad");
     }
 
     function handlePeerReconnected() {
+      setLinkState("paired");
       setPeerOnline(true);
       patchSession({ peerOnline: true });
       logActivity("Peer reconnected", "good");
@@ -606,7 +658,12 @@ export default function HomeScreen() {
     ) {
       const transfer = incomingTransfersRef.current[payload.transferId];
       const chunkIndex = payload.index ?? payload.chunkIndex;
-      if (!transfer || chunkIndex === undefined) {
+      if (
+        !transfer ||
+        chunkIndex === undefined ||
+        chunkIndex >= transfer.totalChunks ||
+        transfer.chunks[chunkIndex] !== undefined
+      ) {
         ack?.({ ok: false });
         return;
       }
@@ -624,6 +681,10 @@ export default function HomeScreen() {
     async function handleFileTransferEnd(payload: { transferId: string }) {
       const transfer = incomingTransfersRef.current[payload.transferId];
       if (!transfer) return;
+      if (transfer.received < transfer.totalChunks) {
+        failIncomingTransfers(payload.transferId);
+        return;
+      }
       delete incomingTransfersRef.current[payload.transferId];
 
       const fullBase64 = transfer.chunks.join("");
@@ -636,10 +697,11 @@ export default function HomeScreen() {
         );
       } else {
         try {
-          const path = `${FileSystem.documentDirectory}${Date.now()}-${transfer.fileName}`;
-          await FileSystem.writeAsStringAsync(path, fullBase64, {
-            encoding: FileSystem.EncodingType.Base64,
-          });
+          const path = await saveReceivedFile(
+            fullBase64,
+            transfer.fileName,
+            transfer.mimeType || "application/octet-stream"
+          );
           setMessages((current) =>
             current.map((m) =>
               m.id === transfer.messageId ? { ...m, localUri: path, progress: 100 } : m
@@ -648,6 +710,10 @@ export default function HomeScreen() {
         } catch (error) {
           console.warn("Could not save incoming file", error);
           logActivity(`Failed to save ${transfer.fileName}`, "bad");
+          setMessages((current) =>
+            current.map((m) => (m.id === transfer.messageId ? { ...m, status: "failed" } : m))
+          );
+          return;
         }
       }
 
@@ -657,11 +723,10 @@ export default function HomeScreen() {
     }
 
     function handleSessionEnded() {
-      cleanupCall();
       resetSessionState();
       setLinkState("closed");
       logActivity("Channel ended", "bad");
-      Alert.alert("Channel closed", "The channel is no longer active.");
+      showDialog("Channel closed", "The channel is no longer active.");
     }
 
     function handlePeerTyping() {
@@ -680,8 +745,7 @@ export default function HomeScreen() {
         return;
       }
       incomingOfferRef.current = payload.offer;
-      setCallState("ringing");
-      patchSession({ callState: "ringing" });
+      updateCallState("ringing");
       setIncomingCall(true);
       logActivity("Incoming call", "info");
       playNotificationSound();
@@ -689,16 +753,17 @@ export default function HomeScreen() {
 
     async function handleCallAccepted(payload: { answer: any }) {
       const pc = peerConnectionRef.current;
-      if (!pc) return;
+      if (!pc || callStateRef.current !== "calling") return;
+      if (ringTimeoutRef.current) clearTimeout(ringTimeoutRef.current);
+      ringTimeoutRef.current = null;
       await pc.setRemoteDescription(new RTCSessionDescription(payload.answer));
       await flushPendingCandidates(pc);
-      setCallState("connected");
-      patchSession({ callState: "connected" });
+      updateCallState("connected");
       logActivity("Call connected", "good");
     }
 
     function handleCallDeclined() {
-      Alert.alert("Call declined", "The peer declined the call.");
+      showDialog("Call declined", "The peer declined the call.");
       cleanupCall();
     }
 
@@ -719,8 +784,8 @@ export default function HomeScreen() {
 
     socket.on("connect", handleConnect);
     socket.on("disconnect", handleDisconnect);
-    socket.on("reconnect_attempt", handleReconnectAttempt);
-    socket.on("reconnect_failed", handleReconnectFailed);
+    socket.io.on("reconnect_attempt", handleReconnectAttempt);
+    socket.io.on("reconnect_failed", handleReconnectFailed);
     socket.on("session-created", handleSessionCreated);
     socket.on("join-success", handleJoinSuccess);
     socket.on("join-error", handleJoinError);
@@ -733,6 +798,7 @@ export default function HomeScreen() {
     socket.on("file-transfer-start", handleFileTransferStart);
     socket.on("file-transfer-chunk", handleFileTransferChunk);
     socket.on("file-transfer-end", handleFileTransferEnd);
+    socket.on("file-transfer-cancel", handleFileTransferCancel);
     socket.on("session-ended", handleSessionEnded);
     socket.on("peer-typing", handlePeerTyping);
     socket.on("peer-stop-typing", handlePeerStopTyping);
@@ -750,8 +816,8 @@ export default function HomeScreen() {
     return () => {
       socket.off("connect", handleConnect);
       socket.off("disconnect", handleDisconnect);
-      socket.off("reconnect_attempt", handleReconnectAttempt);
-      socket.off("reconnect_failed", handleReconnectFailed);
+      socket.io.off("reconnect_attempt", handleReconnectAttempt);
+      socket.io.off("reconnect_failed", handleReconnectFailed);
       socket.off("session-created", handleSessionCreated);
       socket.off("join-success", handleJoinSuccess);
       socket.off("join-error", handleJoinError);
@@ -764,6 +830,7 @@ export default function HomeScreen() {
       socket.off("file-transfer-start", handleFileTransferStart);
       socket.off("file-transfer-chunk", handleFileTransferChunk);
       socket.off("file-transfer-end", handleFileTransferEnd);
+      socket.off("file-transfer-cancel", handleFileTransferCancel);
       socket.off("session-ended", handleSessionEnded);
       socket.off("peer-typing", handlePeerTyping);
       socket.off("peer-stop-typing", handlePeerStopTyping);
@@ -795,14 +862,21 @@ export default function HomeScreen() {
     if (intent !== "create" || !intentStamp) return;
     if (lastCreateStamp.current === intentStamp) return;
     lastCreateStamp.current = intentStamp;
-    createSession();
+    if (!sessionCodeRef.current) {
+      createSession();
+      return;
+    }
+    showDialog("Open a new channel?", "This closes the channel you are in now for both devices.", [
+      { text: "Keep this one", style: "cancel" },
+      { text: "Open new channel", style: "destructive", onPress: createSession },
+    ]);
   }, [intent, intentStamp]);
 
   function joinSession() {
     const cleanedCode = joinCode.trim().toUpperCase();
 
     if (!cleanedCode) {
-      Alert.alert("Missing code", "Enter a channel code first.");
+      showDialog("Missing code", "Enter a channel code first.");
       return;
     }
 
@@ -813,7 +887,7 @@ export default function HomeScreen() {
   function endChannel() {
     if (!sessionCode) return;
 
-    Alert.alert("End channel?", "This closes the channel for both devices.", [
+    showDialog("End channel?", "This closes the channel for both devices.", [
       { text: "Cancel", style: "cancel" },
       {
         text: "End channel",
@@ -837,7 +911,7 @@ export default function HomeScreen() {
   function clearChat() {
     if (messages.length === 0) return;
 
-    Alert.alert("Clear chat?", "This clears messages on this device only.", [
+    showDialog("Clear chat?", "This clears messages on this device only.", [
       { text: "Cancel", style: "cancel" },
       {
         text: "Clear",
@@ -862,11 +936,23 @@ export default function HomeScreen() {
     });
 
     pc.addEventListener("connectionstatechange", () => {
+      if (peerConnectionRef.current !== pc) return;
       if (pc.connectionState === "connected") {
-        setCallState("connected");
+        updateCallState("connected");
       }
-      if (["failed", "disconnected", "closed"].includes(pc.connectionState)) {
-        cleanupCall();
+      if (pc.connectionState === "connected" || pc.connectionState === "failed") {
+        if (callDropTimeoutRef.current) clearTimeout(callDropTimeoutRef.current);
+        callDropTimeoutRef.current = null;
+      }
+      if (pc.connectionState === "failed") {
+        dropCall("The connection to the other device was lost.");
+      }
+      // "disconnected" is often a brief network blip that heals by itself.
+      if (pc.connectionState === "disconnected" && !callDropTimeoutRef.current) {
+        callDropTimeoutRef.current = setTimeout(
+          () => dropCall("The connection to the other device was lost."),
+          CALL_RECONNECT_GRACE_MS
+        );
       }
     });
 
@@ -895,7 +981,20 @@ export default function HomeScreen() {
     pendingCandidatesRef.current = [];
   }
 
+  function dropCall(reason: string) {
+    socket.emit("call-ended", { sessionCode: sessionCodeRef.current });
+    cleanupCall();
+    logActivity("Call ended", "bad");
+    showDialog("Call ended", reason);
+  }
+
   function cleanupCall() {
+    callAttemptRef.current += 1;
+    if (ringTimeoutRef.current) clearTimeout(ringTimeoutRef.current);
+    ringTimeoutRef.current = null;
+    if (callDropTimeoutRef.current) clearTimeout(callDropTimeoutRef.current);
+    callDropTimeoutRef.current = null;
+
     localStreamRef.current?.getTracks().forEach((track: any) => track.stop());
     localStreamRef.current = null;
 
@@ -910,8 +1009,7 @@ export default function HomeScreen() {
       callTimerRef.current = null;
     }
 
-    setCallState("idle");
-    patchSession({ callState: "idle" });
+    updateCallState("idle");
     setCallSeconds(0);
     setIsMuted(false);
     setIncomingCall(false);
@@ -919,13 +1017,20 @@ export default function HomeScreen() {
 
   async function startCall() {
     if (!canSendComputed()) {
-      Alert.alert("No peer connected", "Wait for the other device before calling.");
+      showDialog("No peer connected", "Wait for the other device before calling.");
       return;
     }
-    if (callState !== "idle") return;
+    if (callStateRef.current !== "idle") return;
+
+    updateCallState("calling");
+    const attempt = ++callAttemptRef.current;
 
     try {
       const stream = await getMicStream();
+      if (attempt !== callAttemptRef.current) {
+        stream.getTracks().forEach((track: any) => track.stop());
+        return;
+      }
       localStreamRef.current = stream;
 
       const pc = createPeerConnection();
@@ -933,14 +1038,18 @@ export default function HomeScreen() {
 
       const offer = await pc.createOffer({});
       await pc.setLocalDescription(offer);
+      if (attempt !== callAttemptRef.current) return;
 
-      setCallState("calling");
-      patchSession({ callState: "calling" });
+      ringTimeoutRef.current = setTimeout(
+        () => dropCall("The other device did not answer."),
+        CALL_RING_TIMEOUT_MS
+      );
       socket.emit("call-user", { sessionCode, offer });
       logActivity("Calling peer...", "info");
     } catch (error) {
+      if (attempt !== callAttemptRef.current) return;
       console.warn("startCall failed", error);
-      Alert.alert("Call failed", "Could not access the microphone.");
+      showDialog("Call failed", "Could not access the microphone.");
       cleanupCall();
     }
   }
@@ -948,9 +1057,15 @@ export default function HomeScreen() {
   async function acceptCall() {
     const offer = incomingOfferRef.current;
     if (!offer) return;
+    setIncomingCall(false);
+    const attempt = ++callAttemptRef.current;
 
     try {
       const stream = await getMicStream();
+      if (attempt !== callAttemptRef.current) {
+        stream.getTracks().forEach((track: any) => track.stop());
+        return;
+      }
       localStreamRef.current = stream;
 
       const pc = createPeerConnection();
@@ -961,15 +1076,15 @@ export default function HomeScreen() {
 
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
+      if (attempt !== callAttemptRef.current) return;
 
       socket.emit("call-accepted", { sessionCode, answer });
-      setIncomingCall(false);
-      setCallState("connected");
-      patchSession({ callState: "connected" });
+      updateCallState("connected");
       logActivity("Call connected", "good");
     } catch (error) {
+      if (attempt !== callAttemptRef.current) return;
       console.warn("acceptCall failed", error);
-      Alert.alert("Call failed", "Could not access the microphone.");
+      showDialog("Call failed", "Could not access the microphone.");
       declineCall();
     }
   }
@@ -980,7 +1095,7 @@ export default function HomeScreen() {
   }
 
   function endCall() {
-    if (sessionCode && callState !== "idle") {
+    if (sessionCode && callStateRef.current !== "idle") {
       socket.emit("call-ended", { sessionCode });
     }
     cleanupCall();
@@ -1072,7 +1187,7 @@ export default function HomeScreen() {
     if (!cleanedMessage) return;
 
     if (!sessionCode || !peerOnline) {
-      Alert.alert("No peer connected", "Wait for the other device before sending.");
+      showDialog("No peer connected", "Wait for the other device before sending.");
       return;
     }
 
@@ -1094,15 +1209,24 @@ export default function HomeScreen() {
   }
 
   function retryMessage(chatMessage: ChatMessage) {
+    if (chatMessage.sender !== "me") return;
     if (!peerOnline) {
-      Alert.alert("No peer connected", "Wait for the other device before retrying.");
+      showDialog("No peer connected", "Wait for the other device before retrying.");
       return;
     }
     if (chatMessage.kind === "text" && chatMessage.text) {
       dispatchMessage(chatMessage.text, chatMessage.id);
     }
-    // Failed file/image transfers are simplest to re-send from the picker
-    // again rather than resume — chunk-level resume isn't implemented yet.
+    if (chatMessage.kind !== "text" && chatMessage.localUri) {
+      setMessages((current) => current.filter((m) => m.id !== chatMessage.id));
+      sendAttachment(
+        chatMessage.localUri,
+        chatMessage.fileName ?? "file",
+        chatMessage.mimeType ?? "application/octet-stream",
+        chatMessage.kind,
+        chatMessage.durationMs
+      );
+    }
   }
 
   // ---- File transfer: sending side ----
@@ -1115,8 +1239,23 @@ export default function HomeScreen() {
     durationMs?: number
   ) {
     if (!sessionCode || !peerOnline) {
-      Alert.alert("No peer connected", "Wait for the other device before sending.");
+      showDialog("No peer connected", "Wait for the other device before sending.");
       return;
+    }
+
+    const transferId = makeMessageId();
+
+    function tooLarge(size: number) {
+      if (size <= MAX_FILE_BYTES) return false;
+      showDialog("File too large", `Files are limited to ${formatFileSize(MAX_FILE_BYTES)} for now.`);
+      return true;
+    }
+
+    function markFailed() {
+      setMessages((current) =>
+        current.map((m) => (m.id === transferId ? { ...m, status: "failed" } : m))
+      );
+      logActivity(`Failed to send ${fileName}`, "bad");
     }
 
     try {
@@ -1128,6 +1267,7 @@ export default function HomeScreen() {
         const blob = await response.blob();
 
         fileSize = blob.size;
+        if (tooLarge(fileSize)) return;
 
         base64 = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
@@ -1138,7 +1278,7 @@ export default function HomeScreen() {
               return;
             }
 
-            resolve(reader.result.split(",")[1]);
+            resolve(reader.result.split(",")[1] ?? "");
           };
 
           reader.onerror = reject;
@@ -1147,23 +1287,14 @@ export default function HomeScreen() {
       } else {
         const info = await FileSystem.getInfoAsync(uri);
         fileSize = info.exists && "size" in info ? info.size ?? 0 : 0;
+        if (tooLarge(fileSize)) return;
 
         base64 = await FileSystem.readAsStringAsync(uri, {
           encoding: FileSystem.EncodingType.Base64,
         });
       }
 
-      if (fileSize > MAX_FILE_BYTES) {
-        Alert.alert(
-          "File too large",
-          `Files are limited to ${formatFileSize(MAX_FILE_BYTES)} for now.`
-        );
-        return;
-      }
-
       const totalChunks = Math.max(1, Math.ceil(base64.length / CHUNK_SIZE));
-
-      const transferId = makeMessageId();
 
       const localMessage: ChatMessage = {
         id: transferId,
@@ -1213,10 +1344,8 @@ export default function HomeScreen() {
         });
 
         if (!chunkAck?.ok) {
-          setMessages((current) =>
-            current.map((m) => (m.id === transferId ? { ...m, status: "failed", progress: Math.round(((chunkIndex + 1) / totalChunks) * 100) } : m))
-          );
-          logActivity(`Failed to send ${fileName}`, "bad");
+          markFailed();
+          socket.emit("file-transfer-cancel", { sessionCode, transferId });
           return;
         }
 
@@ -1249,20 +1378,21 @@ export default function HomeScreen() {
       }
     } catch (error) {
       console.warn("sendAttachment failed", error);
-      Alert.alert("Couldn't send that", "Something went wrong reading the file.");
+      markFailed();
+      showDialog("Couldn't send that", "Something went wrong reading the file.");
     }
   }
 
   async function startRecording() {
     if (!canSendComputed()) {
-      Alert.alert("No peer connected", "Wait for the other device before recording.");
+      showDialog("No peer connected", "Wait for the other device before recording.");
       return;
     }
 
     try {
       const permission = await Audio.requestPermissionsAsync();
       if (!permission.granted) {
-        Alert.alert("Permission needed", "Microphone access is required to record voice messages.");
+        showDialog("Permission needed", "Microphone access is required to record voice messages.");
         return;
       }
 
@@ -1271,6 +1401,7 @@ export default function HomeScreen() {
         Audio.RecordingOptionsPresets.HIGH_QUALITY
       );
 
+      recordingRef.current = newRecording;
       setRecording(newRecording);
       setIsRecording(true);
       setRecordingSeconds(0);
@@ -1280,12 +1411,24 @@ export default function HomeScreen() {
       logActivity("Voice recording started", "info");
     } catch (error) {
       console.warn("Could not start recording", error);
-      Alert.alert("Recording failed", "The microphone could not be started.");
+      showDialog("Recording failed", "The microphone could not be started.");
     }
+  }
+
+  // Used when the channel closes mid-recording: stop the microphone, send nothing.
+  function discardRecording() {
+    if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
+    recordingTimerRef.current = null;
+    recordingRef.current?.stopAndUnloadAsync().catch(() => {});
+    recordingRef.current = null;
+    setRecording(null);
+    setIsRecording(false);
+    setRecordingSeconds(0);
   }
 
   async function stopRecording() {
     if (!recording) return;
+    recordingRef.current = null;
 
     try {
       if (recordingTimerRef.current) {
@@ -1312,7 +1455,7 @@ export default function HomeScreen() {
       setRecording(null);
       setIsRecording(false);
       setRecordingSeconds(0);
-      Alert.alert("Voice message failed", "The recording could not be sent.");
+      showDialog("Voice message failed", "The recording could not be sent.");
     }
   }
 
@@ -1349,14 +1492,14 @@ export default function HomeScreen() {
       });
     } catch (error) {
       console.warn("Could not play voice message", error);
-      Alert.alert("Playback failed", "This voice message could not be played.");
+      showDialog("Playback failed", "This voice message could not be played.");
     }
   }
 
   async function pickImage() {
     const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
     if (!permission.granted) {
-      Alert.alert("Permission needed", "Photo library access is required to send images.");
+      showDialog("Permission needed", "Photo library access is required to send images.");
       return;
     }
 
@@ -1387,11 +1530,11 @@ export default function HomeScreen() {
 
   function openAttachmentPicker() {
     if (!canSendComputed()) {
-      Alert.alert("No peer connected", "Wait for the other device before sending.");
+      showDialog("No peer connected", "Wait for the other device before sending.");
       return;
     }
 
-    Alert.alert("Send attachment", undefined, [
+    showDialog("Send attachment", undefined, [
       { text: "Photo", onPress: pickImage },
       { text: "File", onPress: pickDocument },
       { text: "Cancel", style: "cancel" },
@@ -1400,11 +1543,15 @@ export default function HomeScreen() {
 
   async function openReceivedFile(chatMessage: ChatMessage) {
     if (!chatMessage.localUri) return;
+    if (isWeb) {
+      downloadOnWeb(chatMessage.localUri, chatMessage.fileName ?? "file");
+      return;
+    }
     const canShare = await Sharing.isAvailableAsync();
     if (canShare) {
       Sharing.shareAsync(chatMessage.localUri, { mimeType: chatMessage.mimeType });
     } else {
-      Alert.alert("Saved", `File saved to app storage as ${chatMessage.fileName}`);
+      showDialog("Saved", `File saved to app storage as ${chatMessage.fileName}`);
     }
   }
 
@@ -1412,19 +1559,11 @@ export default function HomeScreen() {
     return sessionCode !== "" && peerOnline;
   }
 
-  function handleMessageKeyPress(event: any) {
-    const nativeEvent = event?.nativeEvent ?? {};
-    if (nativeEvent.key === "Enter" && !nativeEvent.shiftKey) {
-      event.preventDefault?.();
-      sendMessage();
-    }
-  }
-
   const signalLevel = SIGNAL_LEVEL[linkState];
   const canSend = canSendComputed();
 
   return (
-    <View style={styles.container}>
+    <KeyboardAvoidingView style={styles.container} behavior="padding" enabled={!isWeb}>
       <View style={[styles.inner, wide && { maxWidth: maxContentWidth, width: "100%", alignSelf: "center" }]}>
       {incomingCall && (
         <View style={styles.callOverlay}>
@@ -1456,7 +1595,7 @@ export default function HomeScreen() {
         >
           <Text style={styles.title}>Connect</Text>
 
-          <Pressable onPress={startCall} disabled={callState !== "idle"} style={styles.headerCallButton}>
+          <Pressable accessibilityLabel="Start voice call" onPress={startCall} disabled={callState !== "idle"} style={styles.headerCallButton}>
             <Feather name="phone" size={20} color={callState !== "idle" ? C.textFaint : C.accent} />
           </Pressable>
         </View>
@@ -1521,12 +1660,7 @@ export default function HomeScreen() {
               placeholderTextColor="#4B5344"
               value={joinCode}
               onChangeText={setJoinCode}
-              onKeyPress={(e) => {
-                const nativeEvent = e?.nativeEvent ?? ({} as any);
-                if ((nativeEvent as any).key === "Enter") {
-                  joinSession();
-                }
-              }}
+              onSubmitEditing={joinSession}
               autoCapitalize="characters"
               maxLength={6}
             />
@@ -1574,7 +1708,7 @@ export default function HomeScreen() {
               <Text style={styles.recordingText}>
                 {callState === "calling" ? "Calling…" : `On call ${formatElapsed(callSeconds)}`}
               </Text>
-              <Pressable onPress={toggleMute} style={{ paddingHorizontal: 8 }}>
+              <Pressable accessibilityLabel={isMuted ? "Unmute" : "Mute"} onPress={toggleMute} style={{ paddingHorizontal: 8 }}>
                 <Feather name={isMuted ? "mic-off" : "mic"} size={16} color={C.text} />
               </Pressable>
               <Pressable onPress={endCall} style={{ paddingHorizontal: 8 }}>
@@ -1605,9 +1739,12 @@ export default function HomeScreen() {
                   ]}
                 >
                   <Pressable
-                    disabled={chatMessage.status !== "failed" && chatMessage.kind !== "file"}
+                    disabled={
+                      chatMessage.kind !== "file" &&
+                      !(chatMessage.status === "failed" && chatMessage.sender === "me")
+                    }
                     onPress={() => {
-                      if (chatMessage.status === "failed") retryMessage(chatMessage);
+                      if (chatMessage.status === "failed" && chatMessage.sender === "me") retryMessage(chatMessage);
                       else if (chatMessage.kind === "file" && chatMessage.localUri) openReceivedFile(chatMessage);
                     }}
                     style={[
@@ -1619,12 +1756,14 @@ export default function HomeScreen() {
                       <Text style={styles.logText}>{chatMessage.text}</Text>
                     ) : chatMessage.kind === "image" ? (
                       <Pressable
-                        onPress={() =>
-                          chatMessage.data &&
-                          setViewerImage({
-                            uri: `data:${chatMessage.mimeType || "image/jpeg"};base64,${chatMessage.data}`,
-                          })
-                        }
+                        accessibilityLabel={chatMessage.fileName}
+                        onPress={() => {
+                          if (chatMessage.status === "failed") retryMessage(chatMessage);
+                          else if (chatMessage.data)
+                            setViewerImage({
+                              uri: `data:${chatMessage.mimeType || "image/jpeg"};base64,${chatMessage.data}`,
+                            });
+                        }}
                       >
                         {chatMessage.data ? (
                           <Image
@@ -1634,12 +1773,14 @@ export default function HomeScreen() {
                           />
                         ) : (
                           <View style={styles.imagePlaceholder}>
-                            <Text style={styles.imagePlaceholderText}>🖼️ receiving…</Text>
+                            <Text style={styles.imagePlaceholderText}>{chatMessage.status === "failed" ? "🖼️ not received" : "🖼️ receiving…"}</Text>
                           </View>
                         )}
                       </Pressable>
                     ) : chatMessage.kind === "voice" ? (
-                      <Pressable style={styles.voiceCard} onPress={() => toggleVoicePlayback(chatMessage)}>
+                      <Pressable style={styles.voiceCard} onPress={() =>
+                          chatMessage.status === "failed" ? retryMessage(chatMessage) : toggleVoicePlayback(chatMessage)
+                        }>
                         <Text style={styles.voicePlayButton}>
                           {playingVoiceId === chatMessage.id ? "❚❚" : "▶"}
                         </Text>
@@ -1682,6 +1823,9 @@ export default function HomeScreen() {
                           {chatMessage.status === "failed" && "⚠ failed — tap to retry"}
                         </Text>
                       ) : null}
+                      {chatMessage.sender === "other" && chatMessage.status === "failed" ? (
+                        <Text style={[styles.statusText2, styles.statusFailed]}>⚠ transfer failed</Text>
+                      ) : null}
                       {chatMessage.sender === "other" && chatMessage.kind === "file" && chatMessage.localUri ? (
                         <Text style={styles.statusText2}>tap to open</Text>
                       ) : null}
@@ -1718,7 +1862,7 @@ export default function HomeScreen() {
                 isRecording && styles.micButtonRecording,
               ]}
               onPress={isRecording ? stopRecording : startRecording}
-              disabled={!canSend}
+              disabled={!canSend && !isRecording}
             >
               <Text style={styles.micButtonText}>{isRecording ? "■" : "🎤"}</Text>
             </AnimatedPressable>
@@ -1730,7 +1874,6 @@ export default function HomeScreen() {
               value={message}
               onChangeText={handleMessageChange}
               onSubmitEditing={sendMessage}
-              onKeyPress={handleMessageKeyPress}
               returnKeyType="send"
               editable={canSend}
               blurOnSubmit={false}
@@ -1755,7 +1898,7 @@ export default function HomeScreen() {
         </Pressable>
       </Modal>
       </View>
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 
@@ -2405,6 +2548,8 @@ const styles = StyleSheet.create({
 
   messageInput: {
     flex: 1,
+    // Browsers give inputs a minimum width, which pushed SEND off narrow screens.
+    minWidth: 0,
     backgroundColor: C.surface,
     borderWidth: 1,
     borderColor: C.border,
