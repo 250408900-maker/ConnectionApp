@@ -3,6 +3,8 @@ import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import 'react-native-reanimated';
 
+import { DialogHost } from '@/components/dialog-host';
+
 export const unstable_settings = {
   anchor: '(tabs)',
 };
@@ -13,6 +15,7 @@ export default function RootLayout() {
       <Stack>
         <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
       </Stack>
+      <DialogHost />
       <StatusBar style="light" />
     </ThemeProvider>
   );

@@ -42,3 +42,8 @@ app-example
 # generated native folders
 /ios
 /android
+
+# tests
+e2e/.dist/
+test-results/
+playwright-report/

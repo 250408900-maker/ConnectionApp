@@ -1,10 +1,15 @@
 const express = require("express");
+const crypto = require("crypto");
 const http = require("http");
 const { Server } = require("socket.io");
 
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = Number(process.env.PORT ?? 3000);
 const CORS_ORIGIN = process.env.CORS_ORIGIN || "*";
-const RECONNECT_GRACE_MS = 20000;
+// How long a dropped device may take to come back before its channel closes.
+const RECONNECT_GRACE_MS = Number(process.env.RECONNECT_GRACE_MS) || 20000;
+// A host that is still waiting for a guest gets longer: on a phone, switching
+// apps to share the code is often enough to drop the socket.
+const WAITING_GRACE_MS = Number(process.env.WAITING_GRACE_MS) || 5 * 60 * 1000;
 const MAX_MESSAGE_CHARS = 4000;
 const MAX_CHUNK_CHARS = 80000;
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
@@ -31,13 +36,14 @@ function generateCode() {
   const characters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
   let code = "";
   for (let i = 0; i < 6; i++) {
-    code += characters[Math.floor(Math.random() * characters.length)];
+    code += characters[crypto.randomInt(characters.length)];
   }
   return code;
 }
 
 function parseSessionCode(code) {
-  const cleaned = String(code ?? "").trim().toUpperCase();
+  if (typeof code !== "string") return null;
+  const cleaned = code.trim().toUpperCase();
   return SESSION_CODE_RE.test(cleaned) ? cleaned : null;
 }
 
@@ -62,15 +68,53 @@ function endSession(code, reason) {
   if (session.timers.guest) clearTimeout(session.timers.guest);
 
   io.to(code).emit("session-ended", reason || "closed");
+  io.in(code).socketsLeave(code);
   delete sessions[code];
 
   console.log(`Session ${code} ended (${reason || "closed"})`);
 }
 
+function startGraceTimer(code, slot, ms) {
+  const { timers } = sessions[code];
+  if (timers[slot]) clearTimeout(timers[slot]);
+  timers[slot] = setTimeout(() => endSession(code, "timeout"), ms);
+}
+
+function clearGraceTimer(session, slot) {
+  if (session.timers[slot]) clearTimeout(session.timers[slot]);
+  session.timers[slot] = null;
+}
+
+// A device is in one channel at a time. Opening or joining another closes the
+// previous one, so its peer is told and it does not linger on the server.
+function leaveOtherSessions(socket, exceptCode) {
+  for (const code of Object.keys(sessions)) {
+    if (code === exceptCode || !belongsToSession(sessions[code], socket.id)) continue;
+    socket.leave(code);
+    endSession(code, "closed");
+  }
+}
+
 io.on("connection", (socket) => {
   console.log("Device connected:", socket.id);
 
+  // Payloads come from the network, so never assume their shape: a handler
+  // that destructures a missing payload would otherwise take down the process.
+  const onPayload = (event, handler) => {
+    socket.on(event, (...args) => {
+      const callback = args.find((arg) => typeof arg === "function");
+      const payload = args[0] && typeof args[0] === "object" ? args[0] : {};
+      try {
+        handler(payload, callback);
+      } catch (error) {
+        console.error(`Handler for ${event} failed:`, error);
+      }
+    });
+  };
+
   socket.on("create-session", () => {
+    leaveOtherSessions(socket);
+
     let code = generateCode();
     while (sessions[code]) {
       code = generateCode();
@@ -81,11 +125,12 @@ io.on("connection", (socket) => {
       guestId: null,
       hostOnline: true,
       guestOnline: false,
+      tokens: { host: crypto.randomUUID(), guest: null },
       timers: { host: null, guest: null },
     };
 
     socket.join(code);
-    socket.emit("session-created", code);
+    socket.emit("session-created", code, { token: sessions[code].tokens.host });
     console.log(`${socket.id} created session ${code}`);
   });
 
@@ -113,25 +158,36 @@ io.on("connection", (socket) => {
       return;
     }
 
+    leaveOtherSessions(socket, cleanedCode);
+
     session.guestId = socket.id;
     session.guestOnline = true;
+    session.tokens.guest = crypto.randomUUID();
+    clearGraceTimer(session, "guest");
     socket.join(cleanedCode);
 
-    socket.emit("join-success", cleanedCode);
-    io.to(cleanedCode).emit("session-connected", cleanedCode);
+    socket.emit("join-success", cleanedCode, { token: session.tokens.guest });
+    if (session.hostOnline) {
+      io.to(cleanedCode).emit("session-connected", cleanedCode);
+    } else {
+      socket.emit("peer-offline");
+    }
     console.log(`${socket.id} joined session ${cleanedCode}`);
   });
 
-  socket.on("call-user", ({ sessionCode, offer }) => {
+  onPayload("call-user", ({ sessionCode, offer }) => {
     const cleanedCode = parseSessionCode(sessionCode);
     const session = cleanedCode ? sessions[cleanedCode] : null;
     if (!session || !belongsToSession(session, socket.id) || !offer) return;
     const peerId = getPeerSocketId(session, socket.id);
-    if (!peerId) return;
+    if (!peerId || !io.sockets.sockets.has(peerId)) {
+      socket.emit("call-ended");
+      return;
+    }
     io.to(peerId).emit("incoming-call", { offer });
   });
 
-  socket.on("call-accepted", ({ sessionCode, answer }) => {
+  onPayload("call-accepted", ({ sessionCode, answer }) => {
     const cleanedCode = parseSessionCode(sessionCode);
     const session = cleanedCode ? sessions[cleanedCode] : null;
     if (!session || !belongsToSession(session, socket.id) || !answer) return;
@@ -140,7 +196,7 @@ io.on("connection", (socket) => {
     io.to(peerId).emit("call-accepted", { answer });
   });
 
-  socket.on("call-declined", ({ sessionCode }) => {
+  onPayload("call-declined", ({ sessionCode }) => {
     const cleanedCode = parseSessionCode(sessionCode);
     const session = cleanedCode ? sessions[cleanedCode] : null;
     if (!session || !belongsToSession(session, socket.id)) return;
@@ -149,7 +205,7 @@ io.on("connection", (socket) => {
     io.to(peerId).emit("call-declined");
   });
 
-  socket.on("call-ice-candidate", ({ sessionCode, candidate }) => {
+  onPayload("call-ice-candidate", ({ sessionCode, candidate }) => {
     const cleanedCode = parseSessionCode(sessionCode);
     const session = cleanedCode ? sessions[cleanedCode] : null;
     if (!session || !belongsToSession(session, socket.id) || !candidate) return;
@@ -158,7 +214,7 @@ io.on("connection", (socket) => {
     io.to(peerId).emit("call-ice-candidate", { candidate });
   });
 
-  socket.on("call-ended", ({ sessionCode }) => {
+  onPayload("call-ended", ({ sessionCode }) => {
     const cleanedCode = parseSessionCode(sessionCode);
     const session = cleanedCode ? sessions[cleanedCode] : null;
     if (!session || !belongsToSession(session, socket.id)) return;
@@ -167,7 +223,7 @@ io.on("connection", (socket) => {
     io.to(peerId).emit("call-ended");
   });
 
-  socket.on("rejoin-session", ({ sessionCode, role }) => {
+  onPayload("rejoin-session", ({ sessionCode, role, token }) => {
     const cleanedCode = parseSessionCode(sessionCode);
     if (!cleanedCode) {
       socket.emit("rejoin-error", "That channel is no longer available.");
@@ -180,31 +236,33 @@ io.on("connection", (socket) => {
       return;
     }
 
-    if (role === "host") {
-      if (session.hostOnline) {
-        socket.emit("rejoin-error", "Host slot already active.");
-        return;
-      }
-      session.hostId = socket.id;
-      session.hostOnline = true;
-      if (session.timers.host) {
-        clearTimeout(session.timers.host);
-        session.timers.host = null;
-      }
-    } else if (role === "guest") {
-      if (session.guestOnline) {
-        socket.emit("rejoin-error", "Guest slot already active.");
-        return;
-      }
-      session.guestId = socket.id;
-      session.guestOnline = true;
-      if (session.timers.guest) {
-        clearTimeout(session.timers.guest);
-        session.timers.guest = null;
-      }
-    } else {
+    if (role !== "host" && role !== "guest") {
       socket.emit("rejoin-error", "Invalid role.");
       return;
+    }
+
+    const idKey = `${role}Id`;
+    const onlineKey = `${role}Online`;
+    const ownsSlot = Boolean(token) && token === session.tokens[role];
+
+    if (token && !ownsSlot) {
+      socket.emit("rejoin-error", "Your place in that channel was taken.");
+      return;
+    }
+
+    // After a network switch the new socket often arrives before the old one
+    // has timed out. The token proves it is the same device, so let it take over.
+    if (session[onlineKey] && !ownsSlot) {
+      socket.emit("rejoin-error", role === "host" ? "Host slot already active." : "Guest slot already active.");
+      return;
+    }
+
+    const previousId = session[idKey];
+    session[idKey] = socket.id;
+    session[onlineKey] = true;
+    clearGraceTimer(session, role);
+    if (previousId && previousId !== socket.id) {
+      io.sockets.sockets.get(previousId)?.disconnect(true);
     }
 
     socket.join(cleanedCode);
@@ -216,17 +274,17 @@ io.on("connection", (socket) => {
     console.log(`${socket.id} rejoined session ${cleanedCode} as ${role}`);
   });
 
-  socket.on("end-session", ({ sessionCode }) => {
+  onPayload("end-session", ({ sessionCode }) => {
     const cleanedCode = parseSessionCode(sessionCode);
     const session = cleanedCode ? sessions[cleanedCode] : null;
     if (!session || !belongsToSession(session, socket.id)) return;
     endSession(cleanedCode, "closed");
   });
 
-  socket.on("send-message", ({ sessionCode, message, messageId }, callback) => {
+  onPayload("send-message", ({ sessionCode, message, messageId }, callback) => {
     const ack = ackOf(callback);
     const cleanedCode = parseSessionCode(sessionCode);
-    const cleanedMessage = String(message ?? "").trim();
+    const cleanedMessage = typeof message === "string" ? message.trim() : "";
     const session = cleanedCode ? sessions[cleanedCode] : null;
 
     if (!session) {
@@ -260,21 +318,21 @@ io.on("connection", (socket) => {
     console.log(`Message sent in ${cleanedCode} (${cleanedMessage.length} chars)`);
   });
 
-  socket.on("typing", ({ sessionCode }) => {
+  onPayload("typing", ({ sessionCode }) => {
     const cleanedCode = parseSessionCode(sessionCode);
     const session = cleanedCode ? sessions[cleanedCode] : null;
     if (!session || !belongsToSession(session, socket.id)) return;
     socket.to(cleanedCode).emit("peer-typing");
   });
 
-  socket.on("stop-typing", ({ sessionCode }) => {
+  onPayload("stop-typing", ({ sessionCode }) => {
     const cleanedCode = parseSessionCode(sessionCode);
     const session = cleanedCode ? sessions[cleanedCode] : null;
     if (!session || !belongsToSession(session, socket.id)) return;
     socket.to(cleanedCode).emit("peer-stop-typing");
   });
 
-  socket.on(
+  onPayload(
     "file-transfer-start",
     ({ sessionCode, transferId, name, size, mimeType, totalChunks, kind, durationMs }, callback) => {
       const ack = ackOf(callback);
@@ -292,11 +350,11 @@ io.on("connection", (socket) => {
         return;
       }
 
-      const fileName = String(name ?? "").slice(0, MAX_FILENAME_CHARS);
+      const fileName = typeof name === "string" ? name.slice(0, MAX_FILENAME_CHARS) : "";
       const fileSize = Number(size);
       const chunks = Number(totalChunks);
 
-      if (!transferId || !fileName || !Number.isFinite(fileSize) || fileSize < 0 || fileSize > MAX_FILE_BYTES) {
+      if (typeof transferId !== "string" || !transferId || !fileName || !Number.isFinite(fileSize) || fileSize < 0 || fileSize > MAX_FILE_BYTES) {
         ack({ ok: false, error: "Invalid file." });
         return;
       }
@@ -326,7 +384,7 @@ io.on("connection", (socket) => {
     }
   );
 
-  socket.on("file-transfer-chunk", ({ sessionCode, transferId, index, data }, callback) => {
+  onPayload("file-transfer-chunk", ({ sessionCode, transferId, index, data }, callback) => {
     const ack = ackOf(callback);
     const cleanedCode = parseSessionCode(sessionCode);
     const session = cleanedCode ? sessions[cleanedCode] : null;
@@ -358,7 +416,7 @@ io.on("connection", (socket) => {
     });
   });
 
-  socket.on("file-transfer-end", ({ sessionCode, transferId }, callback) => {
+  onPayload("file-transfer-end", ({ sessionCode, transferId }, callback) => {
     const ack = ackOf(callback);
     const cleanedCode = parseSessionCode(sessionCode);
     const session = cleanedCode ? sessions[cleanedCode] : null;
@@ -378,6 +436,13 @@ io.on("connection", (socket) => {
     console.log(`File transfer finished in ${cleanedCode}: ${transferId}`);
   });
 
+  onPayload("file-transfer-cancel", ({ sessionCode, transferId }) => {
+    const cleanedCode = parseSessionCode(sessionCode);
+    const session = cleanedCode ? sessions[cleanedCode] : null;
+    if (!session || !belongsToSession(session, socket.id) || !transferId) return;
+    socket.to(cleanedCode).emit("file-transfer-cancel", { transferId });
+  });
+
   socket.on("disconnect", () => {
     console.log("Device disconnected:", socket.id);
 
@@ -387,24 +452,15 @@ io.on("connection", (socket) => {
       if (session.hostId === socket.id && session.hostOnline) {
         session.hostOnline = false;
 
-        if (!session.guestId) {
-          endSession(code, "closed");
-          break;
-        }
-
         socket.to(code).emit("peer-offline");
-        session.timers.host = setTimeout(() => {
-          endSession(code, "timeout");
-        }, RECONNECT_GRACE_MS);
+        startGraceTimer(code, "host", session.guestId ? RECONNECT_GRACE_MS : WAITING_GRACE_MS);
         break;
       }
 
       if (session.guestId === socket.id && session.guestOnline) {
         session.guestOnline = false;
         socket.to(code).emit("peer-offline");
-        session.timers.guest = setTimeout(() => {
-          endSession(code, "timeout");
-        }, RECONNECT_GRACE_MS);
+        startGraceTimer(code, "guest", RECONNECT_GRACE_MS);
         break;
       }
     }
@@ -420,5 +476,5 @@ app.get("/health", (req, res) => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`Server running on port ${PORT}`);
+  console.log(`Server running on port ${server.address().port}`);
 });
